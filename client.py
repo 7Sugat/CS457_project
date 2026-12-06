@@ -10,6 +10,7 @@ Usage:
 import argparse
 import json
 import socket
+import struct
 import sys
 import threading
 import time
@@ -17,7 +18,7 @@ import time
 # Protocol constants (must match server.py)
 ALL_MSG_TYPES = {
     "CONNECT", "LOBBY_WAIT", "GAME_START", "MOVE",
-    "STATE_UPDATE", "ERROR", "DISCONNECT", "GAME_OVER",
+    "STATE_UPDATE", "ERROR", "DISCONNECT", "GAME_OVER", "STATE_RESUME",
 }
 REQUIRED_FIELDS = ("msg_type", "player_id", "payload", "timestamp")
 RECV_SIZE = 1024
@@ -168,7 +169,14 @@ class GameClient:
                     break
                 self.handle_input(line.strip())
         except KeyboardInterrupt:
-            print()
+            # Ctrl+C simulates an abrupt drop: no DISCONNECT message,
+            # and the socket is reset so the server sees
+            # ConnectionResetError and holds the game for us.
+            self.ended.set()
+            self.abort_connection()
+            print(f"\n[INFO] Connection dropped. Run client.py again with "
+                  f"the name '{self.name}' within 60s to resume the game.")
+            return
         finally:
             if not self.ended.is_set():
                 self.send("DISCONNECT")
@@ -177,7 +185,16 @@ class GameClient:
                 self.sock.close()
             except OSError:
                 pass
-            print("Goodbye.")
+        print("Goodbye.")
+
+    def abort_connection(self):
+        """Close with SO_LINGER 0 so the kernel sends a TCP RST."""
+        try:
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                                 struct.pack("ii", 1, 0))
+            self.sock.close()
+        except OSError:
+            pass
 
     def handle_input(self, text):
         """Convert one line of input into MOVE, CONNECT, or DISCONNECT."""
@@ -243,6 +260,7 @@ class GameClient:
             "LOBBY_WAIT": self.on_lobby_wait,
             "GAME_START": self.on_game_start,
             "STATE_UPDATE": self.on_state_update,
+            "STATE_RESUME": self.on_state_resume,
             "ERROR": self.on_error,
             "GAME_OVER": self.on_game_over,
         }
@@ -299,12 +317,33 @@ class GameClient:
     def on_state_update(self, payload):
         """STATE_UPDATE: redraw the board and show whose turn it is."""
         board = payload.get("board", [])
+        if payload.get("status") == "OPPONENT_DISCONNECTED":
+            self.my_turn = False
+            print(f"\n[INFO] {payload.get('message')}")
+            return
         print()
         print(render_board(board, self.side_panel()))
         if game_finished(board):
             self.my_turn = False     # GAME_OVER follows; no prompt
         else:
             self.show_turn_status(payload.get("active_player"))
+
+    def on_state_resume(self, payload):
+        """STATE_RESUME: restore board, scores, and turn after a reconnect."""
+        p1, p2 = payload.get("player1"), payload.get("player2")
+        mark1 = payload.get("player1_mark", "X")
+        mark2 = payload.get("player2_mark", "O")
+        self.mark = mark1 if self.name == p1 else mark2
+        self.opponent = p2 if self.name == p1 else p1
+        self.opponent_mark = mark2 if self.name == p1 else mark1
+        self.scores = dict(payload.get("scores", {}))
+        self.phase = PLAYING
+
+        print("\n" + "=" * 40)
+        print(" GAME RESUMED - no progress lost")
+        print("=" * 40)
+        print(render_board(payload.get("board", []), self.side_panel()))
+        self.show_turn_status(payload.get("active_player"))
 
     def on_error(self, payload):
         """ERROR: show the reason; re-prompt if it is still our turn."""

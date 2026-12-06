@@ -15,7 +15,7 @@ import time
 # Protocol constants
 ALL_MSG_TYPES = {
     "CONNECT", "LOBBY_WAIT", "GAME_START", "MOVE",
-    "STATE_UPDATE", "ERROR", "DISCONNECT", "GAME_OVER",
+    "STATE_UPDATE", "ERROR", "DISCONNECT", "GAME_OVER", "STATE_RESUME",
 }
 CLIENT_MSG_TYPES = {"CONNECT", "MOVE", "DISCONNECT"}
 REQUIRED_FIELDS = ("msg_type", "player_id", "payload", "timestamp")
@@ -25,6 +25,7 @@ RECV_SIZE = 1024
 MAX_BUFFER = 64 * 1024      # max bytes held without a newline
 MAX_NAME_LEN = 20
 REMATCH_TIMEOUT = 30        # seconds
+RECONNECT_GRACE = 60        # seconds a dropped player has to come back
 MAX_PLAYERS = 2
 MIN_PORT, MAX_PORT = 1024, 65535
 
@@ -38,6 +39,7 @@ CHECK_WIN_DRAW = "CHECK_WIN_DRAW"
 GAME_OVER = "GAME_OVER"
 REMATCH = "REMATCH"
 CLIENT_DISCONNECTED = "CLIENT_DISCONNECTED"
+TEMPORARILY_DISCONNECTED = "TEMPORARILY_DISCONNECTED"
 CLEANUP = "CLEANUP"
 
 # The 8 winning lines: 3 rows, 3 columns, 2 diagonals
@@ -136,10 +138,12 @@ class Player:
     def __init__(self, sock, addr):
         self.sock = sock
         self.addr = f"{addr[0]}:{addr[1]}"
+        self.ip = addr[0]            # used to check a reconnecting player
         self.name = None
         self.mark = None
         self.registered = False      # True after a valid CONNECT
         self.wants_rematch = False
+        self.connected = True        # False while in the reconnect grace period
         # Both workers can send to this socket; sendall() is not
         # thread-safe, so sends are serialized per socket.
         self.send_lock = threading.Lock()
@@ -197,6 +201,7 @@ class GameServer:
         self.scores = {}            # name -> wins
         self.game_id = 0            # identifies the current game for timers
         self.rematch_timer = None
+        self.reconnect_timer = None
 
     # ----- main thread ---------------------------------------------------
     def serve_forever(self):
@@ -322,6 +327,15 @@ class GameServer:
                 player.send_error("MALFORMED", "Already connected")
             return True
 
+        name = message["player_id"].strip()[:MAX_NAME_LEN]
+
+        # A returning player during a game re-attaches to their session.
+        if self.state in (PLAYER_TURN, TEMPORARILY_DISCONNECTED):
+            old = self.find_returning_player_locked(name, player.ip)
+            if old:
+                self.reattach_locked(old, player)
+                return True
+
         if self.state != WAITING_FOR_PLAYERS \
                 or len(self.players) >= MAX_PLAYERS:
             log(f"Rejected {player.addr}: game is full.")
@@ -329,7 +343,6 @@ class GameServer:
                               "Game is full. Try again later.")
             return False
 
-        name = message["player_id"].strip()[:MAX_NAME_LEN]
         if not name or name == SERVER_ID:
             name = f"Player{len(self.players) + 1}"
         if any(p.name == name for p in self.players):
@@ -384,6 +397,10 @@ class GameServer:
         Validate (OUT_OF_TURN, OUT_OF_BOUNDS, CELL_TAKEN), update the
         board, check win/draw, switch turn, broadcast.
         """
+        if self.state == TEMPORARILY_DISCONNECTED:
+            player.send_error("OUT_OF_TURN",
+                              "Game paused: waiting for opponent to reconnect")
+            return
         if self.state != PLAYER_TURN or not player.registered:
             player.send_error("OUT_OF_TURN", "No game is in progress")
             return
@@ -465,14 +482,32 @@ class GameServer:
                 self.cleanup_locked()
 
     def handle_disconnect(self, player, graceful):
-        """Remove a player: forfeit if mid-game, otherwise clean up.
+        """Handle a closed or dropped connection.
 
         graceful is True when the client sent DISCONNECT (or was
         rejected), False for EOF or a socket error.
+
+        An abrupt drop mid-game keeps the game state and starts a
+        reconnect grace timer. A graceful DISCONNECT mid-game is a
+        forfeit, as before.
         """
         with self.state_lock:
             if player not in self.players:
-                player.close()      # never joined, or already cleaned up
+                player.close()      # never joined, replaced, or cleaned up
+                return
+
+            # Abrupt drop during a game: hold the state for a grace period.
+            if not graceful and self.state == PLAYER_TURN:
+                self.pause_for_reconnect_locked(player)
+                player.close()
+                return
+
+            # Second player also dropped while paused: end the session.
+            if self.state == TEMPORARILY_DISCONNECTED:
+                self.players.remove(player)
+                log(f"{player.label()} left while the game was paused.")
+                self.cleanup_locked()
+                player.close()
                 return
 
             game_active = self.state == PLAYER_TURN
@@ -494,10 +529,103 @@ class GameServer:
                     self.cleanup_locked()
         player.close()
 
+    # ----- stateful reconnect (caller holds state_lock) ------------------
+    def pause_for_reconnect_locked(self, player):
+        """Mark the player as dropped, keep the game, start the timer."""
+        player.connected = False
+        self.set_state_locked(TEMPORARILY_DISCONNECTED)
+        log(f"{player.label()} marked TEMPORARILY_DISCONNECTED. "
+            f"Game state preserved: board={self.board}, "
+            f"scores={self.scores}, turn={self.active_player.name}")
+        log(f"Waiting {RECONNECT_GRACE}s for {player.name} to reconnect.")
+
+        notice = (f"{player.name} disconnected. Waiting {RECONNECT_GRACE}s "
+                  f"for them to reconnect...")
+        for other in self.players:
+            if other is not player:
+                other.send(make_message("STATE_UPDATE", {
+                    "board": self.board,
+                    "active_player": self.active_player.name,
+                    "status": "OPPONENT_DISCONNECTED",
+                    "message": notice,
+                }))
+
+        self.cancel_reconnect_timer_locked()
+        self.reconnect_timer = threading.Timer(
+            RECONNECT_GRACE, self.on_reconnect_timeout,
+            args=(self.game_id, player.name))
+        self.reconnect_timer.daemon = True
+        self.reconnect_timer.start()
+
+    def find_returning_player_locked(self, name, ip):
+        """Return the in-game player this CONNECT is reclaiming, or None.
+
+        The name must match a seated player and the new connection must
+        come from the same IP. A player still marked connected is also
+        accepted, which covers a drop the server has not noticed yet
+        (for example when packet loss swallowed the TCP RST or FIN).
+        """
+        for seated in self.players:
+            if seated.name == name and seated.ip == ip:
+                return seated
+        return None
+
+    def reattach_locked(self, old, new):
+        """Bind the new socket to the old seat and resume the game."""
+        self.cancel_reconnect_timer_locked()
+        new.name, new.mark = old.name, old.mark
+        new.registered = True
+        self.players[self.players.index(old)] = new
+        if self.active_player is old:
+            self.active_player = new
+        if old.connected:
+            old.close()             # stale socket; its worker exits quietly
+        log(f"{new.label()} reconnected from {new.addr}. "
+            f"Re-bound socket to existing session.")
+
+        self.set_state_locked(PLAYER_TURN)
+        player_x, player_o = self.players
+        self.broadcast_locked(make_message("STATE_RESUME", {
+            "player1": player_x.name,
+            "player2": player_o.name,
+            "player1_mark": player_x.mark,
+            "player2_mark": player_o.mark,
+            "board": self.board,
+            "scores": self.scores,
+            "active_player": self.active_player.name,
+        }))
+        log(f"STATE_RESUME sent: board={self.board}, scores={self.scores}, "
+            f"turn={self.active_player.name}")
+
+    def on_reconnect_timeout(self, game_id, name):
+        """Timer thread: the player did not return in time, so forfeit."""
+        with self.state_lock:
+            if self.state != TEMPORARILY_DISCONNECTED \
+                    or self.game_id != game_id:
+                return              # already reconnected or game ended
+            gone = next((p for p in self.players if p.name == name), None)
+            if gone is None:
+                return
+            log(f"{name} did not reconnect within {RECONNECT_GRACE}s.")
+            self.reconnect_timer = None
+            self.players.remove(gone)
+            self.set_state_locked(CLIENT_DISCONNECTED)
+            opponent = self.players[0]
+            self.scores[opponent.name] += 1
+            self.end_game_locked("FORFEIT", opponent.name,
+                                 "OPPONENT_DISCONNECTED")
+
+    def cancel_reconnect_timer_locked(self):
+        """Cancel the pending reconnect timer, if any."""
+        if self.reconnect_timer is not None:
+            self.reconnect_timer.cancel()
+            self.reconnect_timer = None
+
     def cleanup_locked(self):
         """CLEANUP: close all sessions, reset, go back to waiting."""
         self.set_state_locked(CLEANUP)
         self.cancel_rematch_timer_locked()
+        self.cancel_reconnect_timer_locked()
         for player in self.players:
             player.close()
         self.players = []

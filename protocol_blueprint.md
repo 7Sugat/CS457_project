@@ -30,7 +30,7 @@ Every message still uses these fields:
 
 |Field        |Types    |Rule                                             |
 |-------------|---------|-------------------------------------------------|
-| `msg_type`  | string  | One of the 8 allowed types                      |
+| `msg_type`  | string  | One of the 9 allowed types                      |
 | `player_id` | string  | Player name, or `"SERVER"` for server messages  |
 | `payload`   | object  | Contents depend on `msg_type`; `{}` if empty    |
 | `timestamp` | integer | Unix time in seconds, set by the sender         |
@@ -48,6 +48,7 @@ Only these message types are allowed:
 - `ERROR`
 - `DISCONNECT`
 - `GAME_OVER`
+- `STATE_RESUME`
 
 
 
@@ -214,7 +215,7 @@ Sent when a player intentionally leaves the game.
 }
 ```
 
-If a player leaves during an active game, the other player wins by forfeit.
+If a player leaves during an active game, the other player wins by forfeit. If the connection drops without `DISCONNECT`, the server holds the game for 60 seconds and sends the opponent a `STATE_UPDATE` with `"status": "OPPONENT_DISCONNECTED"`.
 
 ### GAME_OVER
 
@@ -358,3 +359,26 @@ The server should not keep retrying a dead socket.
 - Invalid moves do not change the board or active player
 - `recv()` returning `b""` means the client disconnected
 - Do not add extra fields or message types that are not part of this design
+
+### STATE_RESUME
+
+Direction: Server -> Clients
+
+Sent to both players when a dropped player reconnects with the same name within 60 seconds.
+
+```json
+{
+  "msg_type": "STATE_RESUME",
+  "player_id": "SERVER",
+  "payload": {
+    "player1": "JohnTTT",
+    "player2": "JaneTTT",
+    "player1_mark": "X",
+    "player2_mark": "O",
+    "board": [["X", "", ""], ["", "O", ""], ["", "", ""]],
+    "scores": {"JohnTTT": 0, "JaneTTT": 0},
+    "active_player": "JohnTTT"
+  },
+  "timestamp": 1727000030
+}
+```
