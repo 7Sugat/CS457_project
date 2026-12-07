@@ -1,7 +1,7 @@
 # Sprint 5 Report
 
 **Student:** Sugat Dhar Tuladhar | **Course:** CS 457 | **Server:** `server.tuladhar.edu` (192.168.20.100)  
-**Files:** `sprint_5_degraded_network.pcap`, `sprint_5_video_walkthrough.mp4`
+**Files:** `sprint_5_degraded_network.pcap`, `sprint_5_video_walkthrough.mp4` (if for some reason the video doesn't play on GitHub, [watch online](https://youtu.be/Ei5c7rSByHE))
 
 ---
 
